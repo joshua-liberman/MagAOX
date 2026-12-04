@@ -21,6 +21,7 @@ from .dcamapi4 import (
     DCAM_IDSTR,
     DCAM_PIXELTYPE,
     DCAMCAP_STATUS,
+    DCAMERR,
     DCAMPROP,
     DCAMPROP_OPTION,
 )
@@ -39,6 +40,10 @@ EXTERNAL_RECORDED_PROPERTIES = {
 }
 
 CAMERA_CONNECT_RETRY_SEC = 5
+
+# Consecutive automatic stream restarts (with no frame received in between) before
+# loop() gives up and turns streaming.toggle Off.
+MAX_STREAM_RESTARTS = 5
 
 
 @xconf.config
@@ -127,6 +132,16 @@ class HamCam(XDevice):
     _stream_stop: Optional[threading.Event] = None
     th: Optional[threading.Thread] = None
     streaming: bool = False
+    # Set (from any thread) when DCAM reports NOCONNECTION; loop() closes and reopens the camera.
+    _camera_lost: Optional[threading.Event] = None
+    # Set by stream_thread when capture ends without a pause_stream() request; loop() restarts it.
+    _stream_fault: Optional[threading.Event] = None
+    # True if streaming should be restarted once a lost camera has been reopened.
+    _resume_streaming: bool = False
+    # Runtime camera settings captured at connection loss, re-applied on reconnect.
+    _resume_settings: Optional[dict] = None
+    # Consecutive automatic restarts with no frame received; reset by each good frame.
+    _stream_restarts: int = 0
 
     @staticmethod
     def _as_pixel_int(value) -> Optional[int]:
@@ -671,8 +686,62 @@ class HamCam(XDevice):
             self.properties["cooler_fan"]["target"] = self.cooler_fan_value
             self.update_property(self.properties["cooler_fan"])
 
-    def _apply_config_camera_settings(self):
-        """Apply configured exposure / ROI / binning / defect mode after open."""
+    def _config_camera_settings(self) -> dict:
+        """Return the camera settings from the config file.
+
+        Returns:
+            dict: Values keyed like ``_snapshot_camera_settings()``.
+        """
+        return {
+            "exptime": float(self.config.exptime),
+            "binning": float(self.config.binning),
+            "hpos": int(self.config.hpos),
+            "vpos": int(self.config.vpos),
+            "hsize": int(self.config.hsize),
+            "vsize": int(self.config.vsize),
+            "defectCorrect_Mode": float(self.config.defectCorrect_Mode),
+            "bitdepth": int(self.config.bitdepth),
+        }
+
+    def _snapshot_camera_settings(self) -> dict:
+        """Capture the last-known runtime camera settings for restore after a reconnect.
+
+        Any value that was never read (or whose last read failed) falls back to the
+        config value, so the result is always complete.
+
+        Returns:
+            dict: Values keyed like ``_config_camera_settings()``.
+        """
+        defaults = self._config_camera_settings()
+        current = {
+            "exptime": self.exptime,
+            "binning": self.binning,
+            "hpos": self.hpos,
+            "vpos": self.vpos,
+            "hsize": self.hsize,
+            "vsize": self.vsize,
+            "defectCorrect_Mode": self.defectCorrect_Mode,
+            "bitdepth": self.bitdepth,
+        }
+        settings = {}
+        for key, default in defaults.items():
+            value = current[key]
+            if value is None or value is False:
+                self.log.warning("No cached %s to restore; will use config value %s", key, default)
+                value = default
+            settings[key] = type(default)(value)
+        return settings
+
+    def _apply_camera_settings(self, settings: dict, source: str = "config"):
+        """Apply exposure / ROI / binning / defect mode / bit depth to the open camera.
+
+        Args:
+            settings (dict): Values keyed like ``_config_camera_settings()``.
+            source (str): Label for log messages (e.g. ``"config"`` or ``"restored"``).
+
+        Returns:
+            bool: False if no camera is open, True otherwise (individual failures are logged).
+        """
         if self.cam is None:
             return False
 
@@ -681,16 +750,16 @@ class HamCam(XDevice):
         if subarray_on:
             self.switch_subarray()
 
-        settings = (
-            (DCAM_IDPROP.EXPOSURETIME, float(self.config.exptime), "exptime"),
-            (DCAM_IDPROP.BINNING, float(self.config.binning), "binning"),
-            (DCAM_IDPROP.SUBARRAYHPOS, float(int(self.config.hpos)), "hpos"),
-            (DCAM_IDPROP.SUBARRAYVPOS, float(int(self.config.vpos)), "vpos"),
-            (DCAM_IDPROP.SUBARRAYHSIZE, float(int(self.config.hsize)), "hsize"),
-            (DCAM_IDPROP.SUBARRAYVSIZE, float(int(self.config.vsize)), "vsize"),
-            (DCAM_IDPROP.DEFECTCORRECT_MODE, float(self.config.defectCorrect_Mode), "defectCorrect_Mode"),
+        props = (
+            (DCAM_IDPROP.EXPOSURETIME, float(settings["exptime"]), "exptime"),
+            (DCAM_IDPROP.BINNING, float(settings["binning"]), "binning"),
+            (DCAM_IDPROP.SUBARRAYHPOS, float(int(settings["hpos"])), "hpos"),
+            (DCAM_IDPROP.SUBARRAYVPOS, float(int(settings["vpos"])), "vpos"),
+            (DCAM_IDPROP.SUBARRAYHSIZE, float(int(settings["hsize"])), "hsize"),
+            (DCAM_IDPROP.SUBARRAYVSIZE, float(int(settings["vsize"])), "vsize"),
+            (DCAM_IDPROP.DEFECTCORRECT_MODE, float(settings["defectCorrect_Mode"]), "defectCorrect_Mode"),
         )
-        for prop_id, value, label in settings:
+        for prop_id, value, label in props:
             if not self.cam.prop_setvalue(prop_id, value):
                 self.log.warning(
                     "Failed to set %s=%s: %s",
@@ -699,18 +768,20 @@ class HamCam(XDevice):
                     self.cam.lasterr(),
                 )
             else:
-                self.log.info("Applied config %s=%s", label, value)
+                self.log.info("Applied %s %s=%s", source, label, value)
 
         if not self.check_subarray():
             self.switch_subarray()
 
         # Probe bit-depth options after ROI so mode queries reflect current sensor mode.
         self._probe_bitdepth_capabilities()
-        if int(self.config.bitdepth) > 0:
-            if not self._apply_bitdepth(int(self.config.bitdepth)):
+        bitdepth = int(settings["bitdepth"])
+        if bitdepth > 0:
+            if not self._apply_bitdepth(bitdepth):
                 self.log.warning(
-                    "Failed to apply config bitdepth=%s; leaving camera default",
-                    self.config.bitdepth,
+                    "Failed to apply %s bitdepth=%s; leaving camera default",
+                    source,
+                    bitdepth,
                 )
         return True
 
@@ -753,7 +824,17 @@ class HamCam(XDevice):
             self.bitdepth,
         )
 
-    def _init_camera(self):
+    def _init_camera(self, settings: Optional[dict] = None):
+        """Initialize DCAM, open the configured camera, and apply settings.
+
+        Args:
+            settings (dict, optional): Values keyed like ``_config_camera_settings()`` to
+                apply after opening (used to restore runtime settings after a reconnect).
+                Defaults to the config file values.
+
+        Returns:
+            bool: True if the camera was opened, False to retry on the next loop().
+        """
         self.log.info("Initializing Hamamatsu")
         self.cam = None
 
@@ -782,7 +863,10 @@ class HamCam(XDevice):
         bus = self._dcam_string(self.cam.dev_getstring(DCAM_IDSTR.BUS))
         self.log.info("Opened MODEL=%s, CAMERAID=%s, BUS=%s", model, cameraid, bus)
 
-        self._apply_config_camera_settings()
+        if settings is None:
+            self._apply_camera_settings(self._config_camera_settings(), "config")
+        else:
+            self._apply_camera_settings(settings, "restored")
         self._read_camera_state()
         self._probe_cooler_capabilities()
         self._refresh_frame_rate_bounds(redefine=("frame_rate" in self.properties))
@@ -1091,6 +1175,11 @@ class HamCam(XDevice):
     def setup(self):
         self._stream_lock = threading.RLock()
         self._stream_stop = threading.Event()
+        self._camera_lost = threading.Event()
+        self._stream_fault = threading.Event()
+        self._resume_streaming = False
+        self._resume_settings = None
+        self._stream_restarts = 0
         self.th = None
         self.shmim_name = self.config.shmim_name or self.name
         self.data_dir = self.config.data_dir or f"/opt/MagAOX/rawimages/{self.name}"
@@ -1118,9 +1207,20 @@ class HamCam(XDevice):
         #print("Updating from camera")
         if self.cam is None:
             self.log.debug("No camera detected. Cannot update from camera.")
-            return
-        # Otherwise get values from camera / This can be done better / temp
-        self.exptime = self.cam.prop_getvalue(DCAM_IDPROP.EXPOSURETIME)
+            return False
+        # Probe the connection first so a lost camera does not overwrite the cached
+        # settings (needed for restore on reconnect) with failed-read False values.
+        exptime = self.cam.prop_getvalue(DCAM_IDPROP.EXPOSURETIME)
+        if exptime is False and self._is_connection_lost(self.cam.lasterr()):
+            if not self._camera_lost.is_set():
+                self.log.error(
+                    "Property read failed: %s -- camera connection lost. "
+                    "Will close and reopen the camera.",
+                    self._dcamerr_name(self.cam.lasterr()),
+                )
+                self._camera_lost.set()
+            return False
+        self.exptime = exptime
         #self.gain = self.cam.prop_getvalue(DCAM_IDPROP.CONTRASTGAIN)
         self.hsize = self._as_pixel_int(self.cam.prop_getvalue(DCAM_IDPROP.SUBARRAYHSIZE))
         self.vsize = self._as_pixel_int(self.cam.prop_getvalue(DCAM_IDPROP.SUBARRAYVSIZE))
@@ -1153,10 +1253,11 @@ class HamCam(XDevice):
             self.frame_rate,
             self.bitdepth,
         )
+        return True
 
     def refresh_properties(self):
-        
-        self.update_from_camera()
+        if not self.update_from_camera():
+            return
 
         self.properties['hsize']['current'] = self.hsize
         self.properties['hsize']['target'] = self.hsize
@@ -1360,12 +1461,15 @@ class HamCam(XDevice):
             else:
                 self.log.info("Streaming toggle ON — starting frame acquisition")
                 self.streaming = True
+                self._stream_restarts = 0
                 if not self.start_stream():
                     self.log.error("Failed to start streaming")
                     self.streaming = False
         else:
             self.log.info("Streaming toggle OFF — stopping frame acquisition")
             self.streaming = False
+            # Do not auto-resume after a pending reconnect once the user has turned it off.
+            self._resume_streaming = False
             self.pause_stream()
 
         existing_property["toggle"] = (
@@ -1385,6 +1489,9 @@ class HamCam(XDevice):
 
             # Ensure any previous capture thread is fully stopped before reallocating.
             self._pause_stream_locked()
+            # The previous thread has exited, so any fault it reported is now stale.
+            if self._stream_fault is not None:
+                self._stream_fault.clear()
             self._sync_image_dims()
             if not self._ensure_camstream():
                 return False
@@ -1394,7 +1501,10 @@ class HamCam(XDevice):
             self._stream_stop.clear()
 
             if not self.cam.buf_alloc(10):
-                self.log.error("buf_alloc(10) failed: %s", self.cam.lasterr())
+                err = self.cam.lasterr()
+                self.log.error("buf_alloc(10) failed: %s", self._dcamerr_name(err))
+                if self._is_connection_lost(err) and self._camera_lost is not None:
+                    self._camera_lost.set()
                 try:
                     self.cam.buf_release()
                 except Exception:
@@ -1406,7 +1516,12 @@ class HamCam(XDevice):
             return True
 
     def stream_thread(self):
-        """Capture frames until pause_stream()/cap_stop() ends BUSY state."""
+        """Capture frames into the shmim until pause_stream() sets ``_stream_stop``.
+
+        Any other exit (DCAM error, capture leaving BUSY, shmim write failure) is
+        reported through ``_report_stream_fault()`` so loop() can restart the stream,
+        or close and reopen the camera if its connection was lost.
+        """
         self.log.info("In stream thread")
         # Short timeout so pause_stream can join quickly after cap_stop().
         timeout_ms = 500
@@ -1414,7 +1529,7 @@ class HamCam(XDevice):
             return
 
         if not self.cam.cap_start():
-            self.log.error("cap_start failed: %s", self.cam.lasterr())
+            self._report_stream_fault("cap_start", self.cam.lasterr())
             return
 
         expected_dtype = np.dtype(self.frame_dtype if self.frame_dtype is not None else np.uint16)
@@ -1423,17 +1538,25 @@ class HamCam(XDevice):
             self.cam.cap_status(),
             expected_dtype,
         )
-        while self._stream_stop is None or not self._stream_stop.is_set():
+        while not self._stream_stop_requested():
             cam_status = self.cam.cap_status()
+            if cam_status is False:
+                # The dcamcap_status call itself failed (e.g. NOCONNECTION), not a state change.
+                err = self.cam.lasterr()
+                if not self._stream_stop_requested():
+                    self._report_stream_fault("cap_status", err)
+                break
             if cam_status != DCAMCAP_STATUS.BUSY:
-                self.log.info("Capture left BUSY state (status=%s lasterr=%s)", cam_status, self.cam.lasterr())
+                if not self._stream_stop_requested():
+                    self._report_stream_fault(f"capture left BUSY state (status={cam_status})")
                 break
 
             if not self.cam.wait_capevent_frameready(timeout_ms):
                 err = self.cam.lasterr()
                 if err.is_timeout():
                     continue
-                self.log.info("wait_capevent_frameready failed: %s", err)
+                if not self._stream_stop_requested():  # else ABORT from cap_stop()
+                    self._report_stream_fault("wait_capevent_frameready", err)
                 break
 
             data = self.cam.buf_getlastframedata()
@@ -1466,8 +1589,124 @@ class HamCam(XDevice):
                     self.camstream.write(rawframe)
             except Exception:
                 self.log.exception("Failed to write frame to shmim")
-                # Bail out; pause/restart will recover with a fresh stream.
+                # Bail out; loop() will restart with a fresh stream.
+                self._report_stream_fault("shmim write")
                 break
+            # A frame made it through, so the stream is healthy again.
+            self._stream_restarts = 0
+
+    def _stream_stop_requested(self) -> bool:
+        """Return True if pause_stream() has asked the stream thread to exit."""
+        return self._stream_stop is not None and self._stream_stop.is_set()
+
+    @staticmethod
+    def _is_connection_lost(err) -> bool:
+        """Return True if a DCAM error code means the camera connection is gone.
+
+        Args:
+            err (DCAMERR or int): Error code, e.g. from ``Dcam.lasterr()``.
+
+        Returns:
+            bool: True for ``DCAMERR.NOCONNECTION``.
+        """
+        try:
+            return int(err) == DCAMERR.NOCONNECTION
+        except (TypeError, ValueError):
+            return False
+
+    @staticmethod
+    def _dcamerr_name(err) -> str:
+        """Format a DCAM error code as its DCAMERR name and hex value.
+
+        Args:
+            err (DCAMERR or int): Error code, e.g. from ``Dcam.lasterr()``.
+
+        Returns:
+            str: e.g. ``"NOCONNECTION (0x80000F07)"``, or ``str(err)`` if the code is unknown.
+        """
+        try:
+            e = DCAMERR(int(err))
+            return f"{e.name} (0x{int(err) & 0xFFFFFFFF:08X})"
+        except (ValueError, TypeError):
+            return str(err)
+
+    def _report_stream_fault(self, where: str, err=None):
+        """Log an unrequested end of capture and flag it for loop() to recover.
+
+        Called from the stream thread. Sets ``_camera_lost`` for NOCONNECTION (loop()
+        closes and reopens the camera) and always sets ``_stream_fault`` (loop()
+        restarts the stream if streaming.toggle is still On).
+
+        Args:
+            where (str): The call or condition that ended capture, for the log.
+            err (DCAMERR or int, optional): DCAM error code, if a DCAM call failed.
+        """
+        detail = f"{where} failed: {self._dcamerr_name(err)}" if err is not None else where
+        if err is not None and self._is_connection_lost(err):
+            self.log.error(
+                "%s -- camera connection lost (USB link dropped). Will close and reopen the camera.",
+                detail,
+            )
+            self._camera_lost.set()
+        else:
+            self.log.error("%s; stream stopped, will restart if streaming is on", detail)
+        self._stream_fault.set()
+
+    def _restart_faulted_stream(self):
+        """Restart a stream that ended on its own, giving up after MAX_STREAM_RESTARTS.
+
+        Called from loop() when ``_stream_fault`` is set and the camera is still connected.
+        """
+        self._stream_fault.clear()
+        if not self.streaming:
+            return
+        self._stream_restarts += 1
+        if self._stream_restarts > MAX_STREAM_RESTARTS:
+            self.log.error(
+                "Stream failed %d times in a row with no frames; turning streaming off",
+                MAX_STREAM_RESTARTS,
+            )
+            self._stream_restarts = 0
+            self.streaming = False
+            self.pause_stream()
+            self._publish_streaming_toggle()
+            return
+        self.log.warning(
+            "Restarting stream (attempt %d/%d)", self._stream_restarts, MAX_STREAM_RESTARTS
+        )
+        if not self.start_stream() and not self._camera_lost.is_set():
+            # A lost camera keeps streaming On so the reconnect resumes it.
+            self.log.error("Failed to restart stream; turning streaming off")
+            self.streaming = False
+            self._publish_streaming_toggle()
+
+    def _recover_lost_camera(self):
+        """Close a camera whose connection was lost so loop() reopens it.
+
+        Remembers whether streaming was on and the current runtime settings so the
+        reconnect in loop() can restore both.
+        """
+        self._camera_lost.clear()
+        self._stream_fault.clear()
+        self._stream_restarts = 0
+        self._resume_streaming = bool(self.streaming)
+        self._resume_settings = self._snapshot_camera_settings()
+        self.log.warning(
+            "Closing lost camera (will reconnect%s)",
+            " and resume streaming" if self._resume_streaming else "",
+        )
+        self.pause_stream()
+        self.streaming = False
+        self._publish_streaming_toggle()
+        if self.cam is not None:
+            try:
+                self.cam.dev_close()
+            except Exception:
+                self.log.exception("dev_close failed on lost camera")
+            self.cam = None
+        Dcamapi.uninit()
+        self.properties['fsm']['state'] = 'NOTCONNECTED'
+        self.update_property(self.properties['fsm'])
 
     def set_bitdepth(self, existing_property, new_message):
         """INDI callback: set output bit depth via BITSPERCHANNEL / IMAGE_PIXELTYPE."""
@@ -2231,17 +2470,37 @@ class HamCam(XDevice):
         self._maybe_restart_stream()
 
     def loop(self):
+        """Main app loop: open/reopen the camera, recover the stream, refresh INDI.
+
+        Order of precedence each pass: close a lost camera, (re)open a missing camera
+        (restoring runtime settings and streaming after a loss), restart a stream that
+        ended on its own, then publish current camera properties.
+        """
+        if self._camera_lost.is_set():
+            self._recover_lost_camera()
+            return
         if self.cam is None:
             self.log.debug("Initializing camera...")
-            success = self._init_camera()
+            success = self._init_camera(self._resume_settings)
             if not success:
                 self.log.debug("No camera found yet, retrying on next loop")
                 #self.properties['fsm']['state'] = 'NODEVICE' # Probably don't need this
                 #self.update_property(self.properties['fsm']) # Probably don't need this
                 return
+            self._resume_settings = None
             self.log.debug(f"Have camera: {self.cam}")
             self.properties['fsm']['state'] = 'CONNECTED'
             self.update_property(self.properties['fsm'])
+            if self._resume_streaming:
+                self._resume_streaming = False
+                self.log.info("Camera reconnected; resuming streaming")
+                self.streaming = True
+                if not self.start_stream() and not self._camera_lost.is_set():
+                    self.log.error("Failed to resume streaming after reconnect")
+                    self.streaming = False
+                self._publish_streaming_toggle()
+        elif self._stream_fault.is_set():
+            self._restart_faulted_stream()
         self.refresh_properties()
 
     # Placeholder if desired to be used
