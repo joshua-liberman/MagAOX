@@ -107,6 +107,8 @@ The fix makes the app recover on its own instead of dying:
 7. Should the upstream Hamamatsu USB3 install (`hamamatsu-usb3-el9-install.md` /
    `install_usb3_el9.sh` in the MagAOX repo) set `usbfs_memory_mb`? It deliberately does not,
    saying to raise it only if frames are lost; this failure is that evidence.
+   Answered (user, 2026-12-04): no, do not update the USB3 install script. The setting is
+   documented in `apps/hamCtrl/README.md` and applied by hand on hosts running hamCtrl.
 
 ## Follow-up and Edge Cases
 - If raising usbfs memory does not stop the resets, next suspects in order:
