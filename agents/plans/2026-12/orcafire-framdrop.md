@@ -51,61 +51,74 @@ The fix makes the app recover on its own instead of dying:
   `MAX_STREAM_RESTARTS` (5) attempts in a row with no frame, streaming is turned Off.
 
 ## Key Assumptions
-- The connection loss originates outside the app (USB link, host USB configuration, cabling, or
-  another process using DCAM). Nothing in `hamCtrl` was found that would drop the link. The
-  software fix is recovery, not prevention.
+- The connection loss originates outside the app logic. The exao0 dmesg (see Execution Notes,
+  2026-12-04 USB analysis) points to a host USB transfer failure followed by a device reset,
+  most likely caused by the usbfs memory limit. App-side recovery is a safety net; the real fix
+  is the host USB configuration (R5).
 - The plan says the stream fails "within a few seconds"; the user reported about 5 minutes.
   The fix does not depend on the interval.
 - On reconnect, the user's last runtime settings should take precedence over the config file.
 - Turning `streaming.toggle` Off while a reconnect is pending cancels the automatic resume.
 
 ## Requirements
-- R1: Identify the source of the stream failure. Done: `DCAMERR.NOCONNECTION`; the physical
-  cause still needs host-side diagnosis (see Follow-up).
+- R1: Identify the source of the stream failure. Done: `DCAMERR.NOCONNECTION`, raised when the
+  camera's USB device was reset after a stalled transfer (exao0 dmesg). Most likely cause: the
+  16 MB usbfs limit, smaller than one full frame. Confirmation pending the R5 host test.
 - R2: A lost camera link must not kill the stream permanently. Done: automatic close, reopen,
   settings restore, and stream resume.
 - R3: Other unrequested capture exits must restart the stream. Done, with a cap of
   `MAX_STREAM_RESTARTS`.
-- R4: Dropped frames should not kill the stream. **Proposed, not implemented**:
-  `wait_capevent_frameready` errors `LOSTFRAME` (0x80000301) and `MISSINGFRAME_TROUBLE`
-  (0x80000F06) would be logged and counted while capture continues. Today they go through the
-  restart path, which causes a short gap.
-- R5: Continuous streaming while On. Met except during an actual link loss. Recovery leaves a
-  gap of at least one `loop()` period (1 s) plus camera reopen time.
-- R6: Add a test that the camera can run uninterrupted. **Proposed, not implemented**:
-  `apps/hamCtrl/test/test_hamCtrl.py`, following `apps/aoSim/test/test_aoSim.py`, with a
-  fake DCAM that covers:
+- R4: Dropped frames must not kill the stream; count them, publish to INDI, and log at a rate
+  limit (user, 2026-12-04). Done, modeled on orcaCtrl's `acq_stats`:
+  - `LOSTFRAME` (0x80000301) and `MISSINGFRAME_TROUBLE` (0x80000F06) wait results are counted
+    as `lost_events` and capture continues.
+  - Framestamp gaps against DCAM's transfer count are counted as `skipped`; backwards
+    advances as `stamp_errors`.
+  - Frames superseded before publishing are counted as `dropped`. They are not logged,
+    because publishing only the newest frame supersedes frames by design.
+  - The read-only `acq_stats` property is published every `loop()` pass. New losses are
+    logged at most every 10 s (`ACQ_STATS_WARN_INTERVAL_SEC`).
+- R5: Continuous streaming while On, with no multi-second gaps. A few-second recovery gap is
+  **not acceptable** (user, 2026-12-04), so the USB link must not fail. Fix: raise
+  `usbcore.usbfs_memory_mb` on exao0 (procedure below). **Pending the user's test on exao0.**
+- R6: Test that the camera can run uninterrupted. Done:
+  `apps/hamCtrl/test/test_hamCtrl.py` (layout approved by user, 2026-12-04). Nine tests drive
+  the real `HamCam` against a fake DCAM, covering:
   - steady streaming;
-  - `NOCONNECTION` then reconnect with settings restored and streaming resumed;
-  - an unexpected stop restarting the stream;
-  - a lost camera detected while idle;
-  - dropped frames tolerated (once R4 is in).
-  A hardware soak test (stream for N minutes on `camfire` and check that the shmim
-  frame counter advances) would be a manual procedure documented here.
+  - lost frames tolerated without a restart;
+  - rate-limited loss warnings;
+  - reconnect with settings restored;
+  - restart after an unexpected stop;
+  - idle loss detection;
+  - Off cancelling a pending resume.
+  The hardware soak test is part of the R5 procedure.
 
 ## Questions and Points of Clarification
-1. R4 (dropped frames): should `LOSTFRAME` / `MISSINGFRAME_TROUBLE` be tolerated with a
-   counter, published to INDI and logged at a rate limit, rather than restarting capture?
-2. R6 (test): is the pytest layout `apps/hamCtrl/test/test_hamCtrl.py` with a fake DCAM
-   acceptable? It needs numpy, purepyindi2, xconf and magaox importable, so it would run on
-   the instrument or in the container, not in a bare environment.
-3. R5: is a few-second gap during an actual USB disconnect acceptable? Removing it requires
-   fixing the link itself, not the app.
+1. R4: answered (user, 2026-12-04): count, publish to INDI, rate-limited logging.
+2. R6: answered (user, 2026-12-04): the test layout is OK.
+3. R5: answered (user, 2026-12-04): a few-second gap is not acceptable; fix the USB link.
 4. Rule #12 branch naming: the git user is `joshua-liberman` but the local username and the
    existing branch are `jliberman`. I used the existing `jliberman/orcafire-framedrop`.
 5. Rule #8 asks for `clang-format`, which does not apply to Python, and `hamCtrl` has no Python
    formatter configured. No formatter was run.
+6. Rule #20 (`tests/groups.dox`, `TEST_CASE` Doxygen blocks) is written for C++ Catch2 tests.
+   For this pytest file I followed its intent: a `\file` docstring, a docstring on every test,
+   and the harness wrapped in `\cond`/`\endcond`. It is not added to `groups.dox`.
+7. Should the upstream Hamamatsu USB3 install (`hamamatsu-usb3-el9-install.md` /
+   `install_usb3_el9.sh` in the MagAOX repo) set `usbfs_memory_mb`? It deliberately does not,
+   saying to raise it only if frames are lost; this failure is that evidence.
 
 ## Follow-up and Edge Cases
-- Host-side diagnosis of the link loss (on the camera host, around a failure timestamp):
-  - `dmesg -T` for USB disconnect or reset messages;
-  - `/sys/module/usbcore/parameters/usbfs_memory_mb` (Linux default 16 is low for USB3
-    cameras);
-  - USB autosuspend settings;
-  - a direct host port instead of a hub, and a different cable;
-  - whether a second `hamCtrl` instance runs on the same host. Its repeated
-    `Dcamapi.init()`/`uninit()` retries in `_init_camera()` could disturb the streaming
-    camera.
+- If raising usbfs memory does not stop the resets, next suspects in order:
+  1. Concurrent DCAM property polling while streaming. `refresh_properties()` makes about 20
+     control transfers per second alongside the bulk stream; this could be throttled while
+     streaming.
+  2. The DCAM USB library running on `libusb-compat-0.1` over libusb-1.0 on EL9. Hamamatsu
+     tests only Ubuntu 26.04 and Debian 13. Its unclaimed use of interface 2 shows up in dmesg.
+  3. The physical path. Check `lsusb -t` for a direct 5000M root-hub port, then try a
+     different cable or port.
+  4. A second `hamCtrl` instance on exao0, whose repeated `Dcamapi.init()`/`uninit()`
+     retries could disturb the streaming camera.
 - `loop()` blocks during reopen; on the resurrector branch that also pauses heartbeats. A slow
   reopen could trip the resurrectee timeout.
 - `Dcam.__lasterr` in the vendor wrapper is shared across threads and never cleared, so a logged
@@ -148,3 +161,46 @@ The fix makes the app recover on its own instead of dying:
   Not yet tested on hardware.
 - Documentation pass (AGENTS.md rule 15): file-level `\file`/`\brief`/`\author` docstring and
   docstrings on every function in `core.py`, committed separately per rule 19.
+- 2026-12-04, answers received (R4, R6, R5 above). Implemented R4 and R6:
+  - `core.py`:
+    - module-level `framestamp_skipped()` (a 16-bit port of orcaCtrl's
+      `orcaFramestampSkipped()`) and the constants `ACQ_STATS_ELEMENTS`,
+      `ACQ_STATS_PROBLEMS`, `ACQ_STATS_WARN_INTERVAL_SEC`;
+    - the `_acq_stats` counters and the read-only `acq_stats` INDI property;
+    - `stream_thread()` now reads `cap_transferinfo()` and then `buf_getframe(newest)` in
+      place of `buf_getlastframedata()`, so each frame's framestamp lines up with the
+      transfer count; lost-frame wait results continue capture;
+    - new methods `_account_frame()`, `_publish_acq_stats()` (called from `loop()`),
+      `_reset_acq_stats()` (called from `start_stream()`) and `_is_frame_loss()`;
+      `_recover_lost_camera()` counts `reconnects`.
+  - `test/test_hamCtrl.py`: 9 tests, all passing 10 runs out of 10. Run in a scratch venv
+    with real numpy, purepyindi2, xconf and repo `magaox-python`; ImageStreamIOWrap, magpyx
+    and `libdcamapi.so` were stubbed, which the test does automatically when they are absent.
+- 2026-12-04, USB analysis of the exao0 `dmesg -T` (camera C16240-20UP, 0661:1454, S/N 000027,
+  bus 4 port 2):
+  - `14:48:52` enumerated as device 19. The kernel disabled LPM itself ("LPM exit latency is
+    zeroed"), so LPM is ruled out.
+  - `15:26:41` `usbfs: process 164260 (hamCtrl) did not claim interface 2 before use`. The
+    DCAM USB library touched a new interface, apparently an error path.
+  - `15:26:47` `reset SuperSpeed USB device number 19`, 6 s later, consistent with a transfer
+    timeout followed by a reset. There is **no `USB disconnect`**: the link stayed up and the
+    device was reset in place. This reset is the `NOCONNECTION` hamCtrl sees.
+  - `15:26:47-48` repeated `interface 0 claimed by usbfs while 'hamCtrl' sets config #1`:
+    DCAM retrying configuration while its old session still holds interface 0. hamCtrl's
+    `_recover_lost_camera()` releases it with `dev_close()` and `Dcamapi.uninit()` before
+    reopening.
+  - Conclusion: transfers stalled, not the cable. One full frame (4432 x 2368 x 2, about
+    21 MB) exceeds the default 16 MB usbfs limit, which upstream's EL9 install left
+    unchanged. When the app falls behind and more URBs are queued, a submit fails with
+    ENOMEM, which the kernel does not log. That fits "streams for minutes, then fails".
+- R5 fix procedure for exao0 (user runs; also documented in `apps/hamCtrl/README.md`):
+  1. `cat /sys/module/usbcore/parameters/usbfs_memory_mb` (expect 16).
+  2. `echo 1000 | sudo tee /sys/module/usbcore/parameters/usbfs_memory_mb` (takes effect now).
+  3. `sudo grubby --update-kernel=ALL --args="usbcore.usbfs_memory_mb=1000"` (persistent;
+     usbcore is built into the EL9 kernel, so `modprobe.d` would not work).
+  4. Deploy this branch, restart hamCtrl, and stream full frame at the operating frame rate
+     for at least 30 minutes (6x the old time to failure).
+  5. Pass if `acq_stats.reconnects` = 0, `skipped` = 0, `lost_events` = 0, and
+     `dmesg -T | grep "usb 4-2"` shows no new `reset`. Then check that the setting survives a
+     reboot.
+

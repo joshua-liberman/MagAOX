@@ -55,6 +55,46 @@ CAMERA_CONNECT_RETRY_SEC = 5
 # loop() gives up and turns streaming.toggle Off.
 MAX_STREAM_RESTARTS = 5
 
+# Minimum seconds between acquisition-statistics warnings in the log.
+ACQ_STATS_WARN_INTERVAL_SEC = 10.0
+
+# Elements of the read-only acq_stats INDI property, with labels.
+ACQ_STATS_ELEMENTS = (
+    ("frames", "Frames published"),
+    ("dropped", "Frames transferred but superseded before publishing"),
+    ("skipped", "Camera frames never transferred (framestamp gaps)"),
+    ("lost_events", "DCAM lost-frame events"),
+    ("stamp_errors", "Framestamp errors"),
+    ("reconnects", "Camera reconnects since app start"),
+)
+
+# acq_stats elements that count real frame loss; new counts are logged, rate limited.
+# "dropped" is not one: publishing only the newest frame supersedes frames by design.
+ACQ_STATS_PROBLEMS = ("skipped", "lost_events", "stamp_errors")
+
+
+def framestamp_skipped(last_stamp: int, stamp: int, frames: int) -> int:
+    """Return the number of camera frames skipped between two DCAM frames.
+
+    The camera numbers every frame it reads out with its framestamp, while DCAM's
+    transfer count only counts frames that reached the host. Frames lost on the way
+    (e.g. on the USB link) make the framestamp advance by more than the transfer count.
+    The comparison is modulo 2^16 because the framestamp can behave as a 16-bit counter
+    (same convention as orcaCtrl's ``orcaFramestampSkipped()``); the result is only
+    meaningful if the true difference is within +/-32767 frames.
+
+    Args:
+        last_stamp (int): Framestamp of the earlier frame.
+        stamp (int): Framestamp of the later frame.
+        frames (int): Number of frames DCAM transferred between them.
+
+    Returns:
+        int: 0 if none were skipped, > 0 the number skipped, < 0 if the framestamp
+        advanced by less than the transfer count (a framestamp error).
+    """
+    delta = ((int(stamp) - int(last_stamp)) - int(frames)) & 0xFFFF
+    return delta - 0x10000 if delta >= 0x8000 else delta
+
 
 @xconf.config
 class HamCamConfig(BaseConfig):
@@ -152,6 +192,14 @@ class HamCam(XDevice):
     _resume_settings: Optional[dict] = None
     # Consecutive automatic restarts with no frame received; reset by each good frame.
     _stream_restarts: int = 0
+    # Acquisition statistics keyed by ACQ_STATS_ELEMENTS names. Counts since the last
+    # start_stream() except "reconnects" (since app start). Written by stream_thread
+    # (and _recover_lost_camera for reconnects), published by loop().
+    _acq_stats: Optional[dict] = None
+    # Problem counts already reported in the log, so _publish_acq_stats() logs only new ones.
+    _acq_stats_logged: Optional[dict] = None
+    # time.monotonic() of the last acquisition-statistics warning.
+    _acq_stats_last_warn: float = 0.0
 
     @staticmethod
     def _as_pixel_int(value) -> Optional[int]:
@@ -1160,6 +1208,16 @@ class HamCam(XDevice):
         ))
         self.add_property(nv)
 
+        # Acquisition statistics ------------------------------------------------------------
+        # Read-only counters since the last stream start ("reconnects": since app start).
+        nv = properties.NumberVector(name="acq_stats", perm=constants.PropertyPerm.READ_ONLY)
+        for elem_name, label in ACQ_STATS_ELEMENTS:
+            nv.add_element(DefNumber(
+                name=elem_name, label=label, format='%.0f',
+                min=0, max=float(2**53), step=1, _value=float(self._acq_stats[elem_name]),
+            ))
+        self.add_property(nv)
+
         # Shmim Info ------------------------------------------------------------------------
         tv = properties.TextVector(name="fg_shmimName")
         tv.add_element(DefText(
@@ -1196,6 +1254,9 @@ class HamCam(XDevice):
         self._resume_streaming = False
         self._resume_settings = None
         self._stream_restarts = 0
+        self._reset_acq_stats()
+        self._acq_stats_logged = {key: 0 for key in ACQ_STATS_PROBLEMS}
+        self._acq_stats_last_warn = 0.0
         self.th = None
         self.shmim_name = self.config.shmim_name or self.name
         self.data_dir = self.config.data_dir or f"/opt/MagAOX/rawimages/{self.name}"
@@ -1515,6 +1576,7 @@ class HamCam(XDevice):
             # The previous thread has exited, so any fault it reported is now stale.
             if self._stream_fault is not None:
                 self._stream_fault.clear()
+            self._reset_acq_stats()
             self._sync_image_dims()
             if not self._ensure_camstream():
                 return False
@@ -1541,6 +1603,10 @@ class HamCam(XDevice):
     def stream_thread(self):
         """Capture frames into the shmim until pause_stream() sets ``_stream_stop``.
 
+        Only the newest transferred frame is published each wait. Lost-frame wait results
+        (LOSTFRAME / MISSINGFRAME_TROUBLE) are counted in ``_acq_stats`` and capture
+        continues; framestamp gaps are counted by ``_account_frame()``.
+
         Any other exit (DCAM error, capture leaving BUSY, shmim write failure) is
         reported through ``_report_stream_fault()`` so loop() can restart the stream,
         or close and reopen the camera if its connection was lost.
@@ -1561,6 +1627,9 @@ class HamCam(XDevice):
             self.cam.cap_status(),
             expected_dtype,
         )
+        # Transfer count and framestamp of the previous frame read, for frame accounting.
+        last_count = None
+        last_stamp = None
         while not self._stream_stop_requested():
             cam_status = self.cam.cap_status()
             if cam_status is False:
@@ -1578,12 +1647,35 @@ class HamCam(XDevice):
                 err = self.cam.lasterr()
                 if err.is_timeout():
                     continue
+                if self._is_frame_loss(err):
+                    # Frames were lost before reaching the DCAM buffer; capture continues and
+                    # the number lost is counted from the framestamps.
+                    self._acq_stats["lost_events"] += 1
+                    continue
                 if not self._stream_stop_requested():  # else ABORT from cap_stop()
                     self._report_stream_fault("wait_capevent_frameready", err)
                 break
 
-            data = self.cam.buf_getlastframedata()
-            if data is False or not hasattr(data, "dtype"):
+            # Read the transfer count first, then that newest frame, so the framestamp and
+            # count refer to the same frame.
+            info = self.cam.cap_transferinfo()
+            if info is False:
+                err = self.cam.lasterr()
+                if not self._stream_stop_requested():
+                    self._report_stream_fault("cap_transferinfo", err)
+                break
+            count = int(info.nFrameCount)
+            if count == last_count:
+                continue  # no new frame since the last one published
+            ret = self.cam.buf_getframe(int(info.nNewestFrameIndex))
+            if ret is False:
+                continue
+            frame, data = ret
+            stamp = int(frame.framestamp)
+            self._account_frame(last_count, last_stamp, count, stamp)
+            last_count, last_stamp = count, stamp
+
+            if not hasattr(data, "dtype"):
                 continue
             if data.dtype != expected_dtype:
                 self.log.warning(
@@ -1616,11 +1708,95 @@ class HamCam(XDevice):
                 self._report_stream_fault("shmim write")
                 break
             # A frame made it through, so the stream is healthy again.
+            self._acq_stats["frames"] += 1
             self._stream_restarts = 0
+
+    def _reset_acq_stats(self):
+        """Zero the per-stream acquisition statistics, keeping the reconnect count."""
+        reconnects = self._acq_stats["reconnects"] if self._acq_stats else 0
+        self._acq_stats = {name: 0 for name, _label in ACQ_STATS_ELEMENTS}
+        self._acq_stats["reconnects"] = reconnects
+
+    def _account_frame(self, prev_count: Optional[int], prev_stamp: Optional[int], count: int, stamp: int):
+        """Update dropped / skipped / stamp_errors for a newly read frame.
+
+        Args:
+            prev_count (int, optional): DCAM transfer count at the previous frame read,
+                or None for the first frame of a stream.
+            prev_stamp (int, optional): Framestamp of the previous frame read.
+            count (int): DCAM transfer count (``nFrameCount``) at this frame.
+            stamp (int): Framestamp of this frame.
+        """
+        if prev_count is None or prev_stamp is None:
+            return
+        transferred = count - prev_count
+        if transferred > 1:
+            # Only the newest frame is published; the others were superseded.
+            self._acq_stats["dropped"] += transferred - 1
+        skipped = framestamp_skipped(prev_stamp, stamp, transferred)
+        if skipped > 0:
+            self._acq_stats["skipped"] += skipped
+        elif skipped < 0:
+            self._acq_stats["stamp_errors"] += 1
+
+    def _publish_acq_stats(self, now: Optional[float] = None):
+        """Publish acq_stats to INDI and log new frame-loss counts at most every ACQ_STATS_WARN_INTERVAL_SEC.
+
+        Args:
+            now (float, optional): ``time.monotonic()`` value to use; defaults to the current time.
+        """
+        stats = dict(self._acq_stats)
+        prop = self.properties.get("acq_stats") if self.properties is not None else None
+        if prop is not None:
+            for name, _label in ACQ_STATS_ELEMENTS:
+                prop[name] = float(stats[name])
+            self.update_property(prop)
+
+        # A count below the logged count means start_stream() reset the counters.
+        if any(stats[key] < self._acq_stats_logged[key] for key in ACQ_STATS_PROBLEMS):
+            self._acq_stats_logged = {key: 0 for key in ACQ_STATS_PROBLEMS}
+        new = {key: stats[key] - self._acq_stats_logged[key] for key in ACQ_STATS_PROBLEMS}
+        if not any(new.values()):
+            return
+        now = time.monotonic() if now is None else now
+        if now - self._acq_stats_last_warn < ACQ_STATS_WARN_INTERVAL_SEC:
+            return
+        self.log.warning(
+            "Frames skipped: %d (camera frames not transferred), lost-frame events: %d, "
+            "framestamp errors: %d since the last warning (totals since stream start: "
+            "%d skipped, %d lost-frame events, %d dropped, %d errors, %d published; "
+            "%d reconnects since app start)",
+            new["skipped"],
+            new["lost_events"],
+            new["stamp_errors"],
+            stats["skipped"],
+            stats["lost_events"],
+            stats["dropped"],
+            stats["stamp_errors"],
+            stats["frames"],
+            stats["reconnects"],
+        )
+        self._acq_stats_logged = {key: stats[key] for key in ACQ_STATS_PROBLEMS}
+        self._acq_stats_last_warn = now
 
     def _stream_stop_requested(self) -> bool:
         """Return True if pause_stream() has asked the stream thread to exit."""
         return self._stream_stop is not None and self._stream_stop.is_set()
+
+    @staticmethod
+    def _is_frame_loss(err) -> bool:
+        """Return True if a DCAM wait error means frames were lost but capture continues.
+
+        Args:
+            err (DCAMERR or int): Error code, e.g. from ``Dcam.lasterr()``.
+
+        Returns:
+            bool: True for ``DCAMERR.LOSTFRAME`` and ``DCAMERR.MISSINGFRAME_TROUBLE``.
+        """
+        try:
+            return int(err) in (DCAMERR.LOSTFRAME, DCAMERR.MISSINGFRAME_TROUBLE)
+        except (TypeError, ValueError):
+            return False
 
     @staticmethod
     def _is_connection_lost(err) -> bool:
@@ -1712,6 +1888,7 @@ class HamCam(XDevice):
         self._camera_lost.clear()
         self._stream_fault.clear()
         self._stream_restarts = 0
+        self._acq_stats["reconnects"] += 1
         self._resume_streaming = bool(self.streaming)
         self._resume_settings = self._snapshot_camera_settings()
         self.log.warning(
@@ -2497,7 +2674,7 @@ class HamCam(XDevice):
 
         Order of precedence each pass: close a lost camera, (re)open a missing camera
         (restoring runtime settings and streaming after a loss), restart a stream that
-        ended on its own, then publish current camera properties.
+        ended on its own, then publish current camera properties and acq_stats.
         """
         if self._camera_lost.is_set():
             self._recover_lost_camera()
@@ -2525,6 +2702,7 @@ class HamCam(XDevice):
         elif self._stream_fault.is_set():
             self._restart_faulted_stream()
         self.refresh_properties()
+        self._publish_acq_stats()
 
     # Placeholder if desired to be used
     def _gather_metadata(self):
