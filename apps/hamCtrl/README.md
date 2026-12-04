@@ -47,6 +47,38 @@ _List of controls via cursesINDI interface and there rough estimated status._
  
 _Range values are assuming Dcam is set to `SENSORMODE_AREA`. Refer to the HTML docs for the 15550-22UP property information for more details._
 
+## Acquisition statistics and recovery
+
+`acq_stats` is read-only INDI, updated every `loop()` pass. Counts reset at each stream start, except `reconnects`.
+
+| Element | Meaning |
+| --- | --- |
+| `frames` | Frames published to the shmim |
+| `dropped` | Frames transferred but replaced by a newer one before publishing. hamCtrl publishes only the newest frame, so this is expected when the camera outpaces the app, and it is never logged as a warning |
+| `skipped` | Camera frames that never reached the host, counted from framestamp gaps. A non-zero value points at the USB link |
+| `lost_events` | DCAM `LOSTFRAME` / `MISSINGFRAME_TROUBLE` wait results. Capture continues |
+| `stamp_errors` | Framestamp advanced by less than the transfer count |
+| `reconnects` | Times the camera was closed and reopened after `NOCONNECTION`, since app start |
+
+New `skipped`, `lost_events` or `stamp_errors` counts are logged as a warning at most every 10 s.
+
+If DCAM reports `NOCONNECTION`, hamCtrl closes the camera and reopens it. It then restores the ROI, exposure, binning, defect correction and bit depth in use at the time of the loss, and resumes streaming if it was on. Any other unexpected end of capture restarts the stream. After 5 restarts in a row with no frames, streaming is turned off.
+
+## Host USB setup
+
+Recovery leaves a gap in the stream, so the USB host must be configured so the link does not fail. The kernel's usbfs buffer limit defaults to 16 MB, smaller than one full ORCA-Fire frame (4432 x 2368 x 2 bytes, about 21 MB). Raise it on any host that runs hamCtrl:
+
+```bash
+cat /sys/module/usbcore/parameters/usbfs_memory_mb                      # 16 = kernel default
+echo 1000 | sudo tee /sys/module/usbcore/parameters/usbfs_memory_mb     # takes effect now, until reboot
+sudo grubby --update-kernel=ALL --args="usbcore.usbfs_memory_mb=1000"   # persistent (EL9; usbcore is built in)
+```
+
+Restart hamCtrl after changing it. To check the link while streaming:
+
+- `acq_stats.reconnects` and `acq_stats.skipped` should stay at 0.
+- `dmesg -T | grep usb` should show no `reset SuperSpeed USB device` for the camera.
+
 ## Related Docs
 
 - [ORCA-Fire C16240-20UP](https://www.hamamatsu.com/us/en/product/cameras/cmos-cameras/C16240-20UP.html)
