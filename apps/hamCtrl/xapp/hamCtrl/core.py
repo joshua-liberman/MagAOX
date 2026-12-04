@@ -1,3 +1,13 @@
+"""\file core.py
+\brief MagAO-X Python INDI device for Hamamatsu DCAM (qCMOS / ORCA) cameras.
+\author Stephanie F. Rinaldi, Adam Schilperoort
+
+Opens the camera selected by ``camera_id``, mirrors exposure / ROI / binning /
+cooler / bit-depth settings to INDI, and streams frames into an ImageStream shmim
+while ``streaming.toggle`` is On. If DCAM reports ``NOCONNECTION`` (camera link
+lost), loop() closes and reopens the camera, restores the runtime settings, and
+resumes streaming.
+"""
 # Experimental State app / still has items to be added potentially but being used for testing camera.
 ## Last version date- 2025-03-03, SFR
 ## Separate Tool from Dcam API needed to control fan to be turned off currently (DCAM-API_Lite_for_Linux_v24.12.6898)
@@ -151,6 +161,7 @@ class HamCam(XDevice):
         return int(round(float(value)))
 
     def emit_telem_hamcam(self):
+        """Emit the ``telem_hamcam`` telemetry record with the current ROI."""
         self.log.info(f"In emit_telem_hamcam")
         print("In emit_telem_hamcam")
         w = self.width
@@ -177,6 +188,7 @@ class HamCam(XDevice):
 
     @staticmethod
     def _dcam_string(value) -> str:
+        """Return a DCAM string-query result as ``str``, or ``""`` if the query failed."""
         if value is False or value is None:
             return ""
         return str(value)
@@ -1173,6 +1185,10 @@ class HamCam(XDevice):
 
 
     def setup(self):
+        """XDevice hook: create stream/recovery state, wait for INDI, define properties.
+
+        The camera itself is opened later by loop() so a missing camera does not block startup.
+        """
         self._stream_lock = threading.RLock()
         self._stream_stop = threading.Event()
         self._camera_lost = threading.Event()
@@ -1203,8 +1219,13 @@ class HamCam(XDevice):
 
 
     def update_from_camera(self):
-        # If no camera is detected
-        #print("Updating from camera")
+        """Read current camera settings into the cached attributes.
+
+        Flags ``_camera_lost`` (without touching the cache) if DCAM reports NOCONNECTION.
+
+        Returns:
+            bool: True if values were read, False if no camera is open or it was lost.
+        """
         if self.cam is None:
             self.log.debug("No camera detected. Cannot update from camera.")
             return False
@@ -1256,6 +1277,7 @@ class HamCam(XDevice):
         return True
 
     def refresh_properties(self):
+        """Read camera settings and publish them to INDI; skipped if the read failed."""
         if not self.update_from_camera():
             return
 
@@ -1331,6 +1353,7 @@ class HamCam(XDevice):
 
     # Testing Item
     def teardown(self):
+        """XDevice hook: stop streaming, close the camera, and uninitialize DCAM."""
         self.log.info('Shutting down.')
         self.pause_stream()
         if self.cam is not None:
@@ -2505,6 +2528,7 @@ class HamCam(XDevice):
 
     # Placeholder if desired to be used
     def _gather_metadata(self):
+        """Return a dict of FITS-style header values read from the camera (unused)."""
         meta = {
             #'GAIN': self.cam.prop_getvalue(DCAM_IDPROP.CONTRASTGAIN),
             'EXPTIME': self.cam.prop_getvalue(DCAM_IDPROP.EXPOSURETIME),
@@ -2527,6 +2551,7 @@ class CameraStreamThread(threading.Thread):
     # stolen from https://stackoverflow.com/a/15734837
 
     def __init__(self, cam, shmim, height, width):
+        """Store the camera, target shmim, and frame size; start paused (unused)."""
         super(CameraStreamThread, self).__init__()
         self.iterations = 0
         self.daemon = True  # Allow main to exit even if still running.
@@ -2539,4 +2564,5 @@ class CameraStreamThread(threading.Thread):
         self.width = width
 
     def run(self):
+        """Thread entry point (incomplete prototype, unused)."""
         self.resume()
