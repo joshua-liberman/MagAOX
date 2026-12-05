@@ -82,7 +82,8 @@ The fix makes the app recover on its own instead of dying:
   **not acceptable** (user, 2026-12-04), so the USB link must not fail. Fix: raise
   `usbcore.usbfs_memory_mb` on exao0 (procedure below). **Not sufficient (user, 2026-12-04):**
   with the limit at 1000 MB and this branch installed, the stream still fails and reconnects.
-  The next step is the A/B soak test in Execution Notes.
+  The next step is the A/B soak test in Execution Notes. **Resolved (user, 2026-12-04):**
+  moving the camera to a different USB port on exao0 fixed the stream failures.
 - R6: Test that the camera can run uninterrupted. Done:
   `apps/hamCtrl/test/test_hamCtrl.py` (layout approved by user, 2026-12-04). Nine tests drive
   the real `HamCam` against a fake DCAM, covering:
@@ -264,4 +265,10 @@ The fix makes the app recover on its own instead of dying:
        If the low rate streams cleanly and the full rate fails, the cause is USB throughput.
     3. Collect `lsusb -t`, `lspci -nn | grep -i usb`, and kernel messages with accurate
        times: `journalctl -k -o short-iso-precise --since "-30 min"`.
+- 2026-12-04, resolution: the user moved the camera to a different USB port on exao0 and the
+  stream no longer fails. This fits the soak results: frames arrived well below the camera's
+  rate, then the device was reset. The original port or its controller could not sustain
+  full-frame throughput. Recommendation: keep the camera on that port, and note the port on
+  the exao0 hardware record. `usbfs_memory_mb=1000` was left in place; it is harmless and
+  recommended for USB3 cameras.
 
