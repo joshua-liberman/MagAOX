@@ -80,7 +80,9 @@ The fix makes the app recover on its own instead of dying:
     logged at most every 10 s (`ACQ_STATS_WARN_INTERVAL_SEC`).
 - R5: Continuous streaming while On, with no multi-second gaps. A few-second recovery gap is
   **not acceptable** (user, 2026-12-04), so the USB link must not fail. Fix: raise
-  `usbcore.usbfs_memory_mb` on exao0 (procedure below). **Pending the user's test on exao0.**
+  `usbcore.usbfs_memory_mb` on exao0 (procedure below). **Not sufficient (user, 2026-12-04):**
+  with the limit at 1000 MB and this branch installed, the stream still fails and reconnects.
+  The next step is the A/B soak test in Execution Notes.
 - R6: Test that the camera can run uninterrupted. Done:
   `apps/hamCtrl/test/test_hamCtrl.py` (layout approved by user, 2026-12-04). Nine tests drive
   the real `HamCam` against a fake DCAM, covering:
@@ -205,4 +207,23 @@ The fix makes the app recover on its own instead of dying:
   5. Pass if `acq_stats.reconnects` = 0, `skipped` = 0, `lost_events` = 0, and
      `dmesg -T | grep "usb 4-2"` shows no new `reset`. Then check that the setting survives a
      reboot.
+- 2026-12-04, usbfs result: `usbfs_memory_mb` reads 1000 on exao0, with this branch installed
+  and hamCtrl restarted, but streaming still fails and reconnects. usbfs memory is therefore
+  not the cause, or not the only one. Correction to the dmesg analysis above: the kernel prints
+  `did not claim interface N before use` only the first time a process uses an interface, so
+  the 15:26:41 line may simply mark hamCtrl (re)opening the camera, not an error path.
+  What still holds: the device was reset in place, with no disconnect, after which DCAM
+  reports NOCONNECTION.
+- Added `apps/hamCtrl/tools/dcam_soak.py`: a standalone DCAM stream using hamCtrl's wrapper,
+  with no INDI, shmim or hamCtrl threads, reporting the same frame accounting as `acq_stats`
+  plus the exact failing call and a wall-clock time to compare against `dmesg -T`. A/B
+  procedure on exao0 (stop hamCtrl first):
+  - A: `python3 tools/dcam_soak.py --camera-id 000027 --minutes 30`, a bare stream. If it
+    fails, the cause is the host, driver or hardware (next: libusb-compat on EL9,
+    `lsusb -t`, cable and port, comparing with orcaCtrl).
+  - B: the same with `--poll-hz 1`, which adds hamCtrl's property reads during capture. If
+    only B fails, the trigger is concurrent property reads; fix in hamCtrl by not polling the
+    camera while streaming (or serializing DCAM calls).
+  - Smoke-tested here with the unit-test fake DCAM: it passes on a healthy link, counting lost
+    frames without stopping, and fails with `NOCONNECTION` and a timestamp when the link drops.
 
