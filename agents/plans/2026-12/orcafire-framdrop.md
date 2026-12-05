@@ -133,6 +133,10 @@ The fix makes the app recover on its own instead of dying:
 - Already present before this work: if a stream thread does not exit within the 2 s join in
   `_pause_stream_locked()`, `start_stream()` can end up with two capture threads.
 - `CameraStreamThread` is an unused prototype; left as is.
+- INDI callbacks (setters, `handle_streaming`) can call DCAM from another thread while
+  `_recover_lost_camera()` closes the camera. Closing under an in-progress call may corrupt
+  the vendor library's heap, as in the `munmap_chunk` abort seen in soak run B. Consider
+  serializing DCAM access with a lock around `dev_close()`.
 
 ## Execution Notes
 - 2026-12-04: Note on ordering: the reconnect implementation was done before this plan was
@@ -226,4 +230,38 @@ The fix makes the app recover on its own instead of dying:
     camera while streaming (or serializing DCAM calls).
   - Smoke-tested here with the unit-test fake DCAM: it passes on a healthy link, counting lost
     frames without stopping, and fails with `NOCONNECTION` and a timestamp when the link drops.
+- 2026-12-04, soak results on exao0 (camera at power-on settings: 4432x2368, exptime 8.65 ms,
+  internal frame rate 15.8 Hz):
+  - A, bare stream: **failed**. 0 frames, 10 x 1 s timeouts, then `cap_status`
+    NOCONNECTION. Property polling is ruled out as the trigger.
+  - B, `--poll-hz 1`: 22 frames in about 6 s (about 4 fps against 15.8 Hz), then timeouts
+    and FAILREADCAMERA on the temperature and cooler properties, then NOCONNECTION. The tool
+    aborted on exit with `munmap_chunk(): invalid pointer`.
+  - The `dmesg -T` clock runs about 59 s behind the tool's clock (each run's first
+    "did not claim interface 2" line matches its camera open). Mapped onto the tool's times:
+    - A: device reset at stream start, then about 10 rejected set-config attempts, and
+      another reset when the tool closed the camera.
+    - B: reset 6 s after start, matching the first timeout. Same 6 s pattern as the original
+      15:26 event.
+  - Interpretation:
+    - The host receives frames far below the camera's rate (full frame at 15.8 Hz is about
+      330 MB/s, near the practical USB 3.0 limit), and the device is then reset.
+    - After each reset the vendor library fails to reconfigure the camera: set-config is
+      rejected (EBUSY) while it still holds interface 0. Only a full close and reopen
+      recovers, which hamCtrl now does.
+    - B's `skipped=46940` and `stamp_errors=5` are most likely the framestamp restarting
+      after the reset, not real gaps.
+  - The abort on exit may come from the tool: the poller join timed out after 2 s, so
+    `dev_close()` could run during a property read. Fixed: join without a timeout. The same
+    hazard exists in hamCtrl if an INDI callback calls DCAM during `_recover_lost_camera()`;
+    see Follow-up.
+  - Next tests, all run by the user on exao0:
+    1. Power-cycle the camera (A failed from the start, possibly after the earlier resets
+       left it in a bad state).
+    2. Bandwidth A/B with 1 s status lines:
+       - default rate: `--report-sec 1`;
+       - about 4 Hz (about 84 MB/s): `--exptime 0.25 --report-sec 1`.
+       If the low rate streams cleanly and the full rate fails, the cause is USB throughput.
+    3. Collect `lsusb -t`, `lspci -nn | grep -i usb`, and kernel messages with accurate
+       times: `journalctl -k -o short-iso-precise --since "-30 min"`.
 

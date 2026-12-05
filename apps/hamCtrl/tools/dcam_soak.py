@@ -221,8 +221,9 @@ def main():
     finally:
         elapsed = time.monotonic() - start
         if poller is not None:
+            # Wait for any in-progress property read: closing the camera under it is unsafe.
             poller.stop.set()
-            poller.join(timeout=2.0)
+            poller.join()
         cam.cap_stop()
         cam.buf_release()
         cam.dev_close()
