@@ -79,6 +79,14 @@ Restart hamCtrl after changing it. To check the link while streaming:
 - `acq_stats.reconnects` and `acq_stats.skipped` should stay at 0.
 - `dmesg -T | grep usb` should show no `reset SuperSpeed USB device` for the camera.
 
+If the stream still fails, stop hamCtrl and run `tools/dcam_soak.py`. It streams with the same DCAM wrapper, without hamCtrl, and reports the exact failing call and time. Run it once bare and once with `--poll-hz 1` (hamCtrl's property reads during capture) to tell host or hardware problems apart from app-triggered ones:
+
+```bash
+cd apps/hamCtrl
+python3 tools/dcam_soak.py --camera-id 000027 --minutes 30
+python3 tools/dcam_soak.py --camera-id 000027 --minutes 30 --poll-hz 1
+```
+
 ## Related Docs
 
 - [ORCA-Fire C16240-20UP](https://www.hamamatsu.com/us/en/product/cameras/cmos-cameras/C16240-20UP.html)
