@@ -345,3 +345,12 @@ The fix makes the app recover on its own instead of dying:
   the exao0 hardware record. `usbfs_memory_mb=1000` was left in place; it is harmless and
   recommended for USB3 cameras.
 
+- 2026-12-07, xsup password prompt (user request): `xctrl` (and `resuctrl`) restart apps,
+  including hamCtrl, through `sudo -u xsup`, which prompts for a password unless sudoers allows
+  it. Added `setup/steps/configure_xsup_sudoers.sh`, which restores the upstream MagAO-X rule
+  `%magaox-dev ALL = (xsup) NOPASSWD: ALL` in `/etc/sudoers.d/xsup`. Passwordless sudo applies
+  only to running commands as xsup, not as root. The step was dropped when the setup scripts
+  moved to the magao-x-setup repo. The rule was checked with `visudo -cf` but not installed
+  here. `xctrl` itself is unchanged: making it non-interactive (`sudo -n`) would turn the
+  prompt into a failure on hosts without the rule. The user must run it once on exao0, and be in
+  `magaox-dev`.
