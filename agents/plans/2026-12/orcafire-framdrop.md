@@ -176,15 +176,15 @@ The fix makes the app recover on its own instead of dying:
 6. Rule #20 (`tests/groups.dox`, `TEST_CASE` Doxygen blocks) is written for C++ Catch2 tests.
    For this pytest file I followed its intent: a `\file` docstring, a docstring on every test,
    and the harness wrapped in `\cond`/`\endcond`. It is not added to `groups.dox`.
-8. Round 2 F0: which `acq_stats` counter grows at 1024x1024 (`dropped`, `skipped`,
-   `lost_events`, or `reconnects`), what `frame_rate` reads, and where were the drops seen?
-9. Round 2: approve F1-F4 (host-side fixes) for implementation, plus F5 if the F0 data
-   shows camera-to-host loss? The buffer-memory cap in F2 (about 2 GB) is also open to choice.
 7. Should the upstream Hamamatsu USB3 install (`hamamatsu-usb3-el9-install.md` /
    `install_usb3_el9.sh` in the MagAOX repo) set `usbfs_memory_mb`? It deliberately does not,
    saying to raise it only if frames are lost; this failure is that evidence.
    Answered (user, 2026-12-04): no, do not update the USB3 install script. The setting is
    documented in `apps/hamCtrl/README.md` and applied by hand on hosts running hamCtrl.
+8. Round 2 F0: which `acq_stats` counter grows at 1024x1024 (`dropped`, `skipped`,
+   `lost_events`, or `reconnects`), what `frame_rate` reads, and where were the drops seen?
+9. Round 2: approve F1-F4 (host-side fixes) for implementation, plus F5 if the F0 data
+   shows camera-to-host loss? The buffer-memory cap in F2 (about 2 GB) is also open to choice.
 
 ## Follow-up and Edge Cases
 - If raising usbfs memory does not stop the resets, next suspects in order:
