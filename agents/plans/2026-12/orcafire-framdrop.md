@@ -95,6 +95,75 @@ The fix makes the app recover on its own instead of dying:
   - idle loss detection;
   - Off cancelling a pending resume.
   The hardware soak test is part of the R5 procedure.
+- R7 (2026-12-07): Frames are still dropped after the USB port fix, even at a 1024x1024 ROI
+  (user). **Proposed fixes F1-F5 below, not implemented; waiting for review.**
+
+## Round 2 (2026-12-07): frame drops after the USB fix
+### Findings in the current code
+- `stream_thread()` publishes only the **newest** frame per frame-ready wait. Any stall longer
+  than one frame period means superseded frames are never published. They are counted as
+  `dropped`, and by design never logged. At 1024x1024 with the 8.65 ms default exposure the
+  camera runs at up to about 115 fps, so a stall of more than about 9 ms loses frames.
+- The DCAM buffer is fixed at `buf_alloc(10)`, about 87 ms at 115 fps. Even if every frame
+  were drained, a stall of that length would overrun it.
+- Each frame costs three passes over the pixels, plus two property reads (`buf_getframe()` in
+  the vendor wrapper re-reads FRAMEBUNDLE_MODE and NUMBEROF_VIEW on every call):
+  1. `np.zeros` allocates and zeroes a new array;
+  2. `dcambuf_copyframe` copies the frame into it;
+  3. `ImageStream.write` copies it into the shmim.
+- Every second, `loop()` reads about 20 camera properties through DCAM and publishes about 20
+  INDI properties. The INDI work holds the Python GIL, which stalls the stream thread. The
+  reads also add USB control traffic during capture.
+- orcaCtrl, the C++ app for the same camera family, avoids all of these:
+  - it drains every frame in order;
+  - it sizes the buffer with `orcaBufferFrames()` (seconds of frames, capped by memory);
+  - it locks frames with `dcambuf_lockframe()` instead of allocating and copying;
+  - it counts `dropped` only for real buffer overruns.
+- Not drops: TOC's viewer gets camfire through `mzmqServerTIC`, which has `fpsTgt=10` (and
+  `mzmqServerTIC_Remote` has `fpsTgt=1`). rtimv on exao6 therefore shows at most about 10 fps
+  by design, regardless of the camera rate.
+- 1024x1024 at about 115 fps is still about 240 MB/s over USB. If the drops are camera to
+  host (`skipped` or `lost_events`), the link is still near its limit.
+
+### Proposed fixes (in order)
+- F0 Diagnose first, with no code change. While streaming at 1024x1024, read
+  `camfire.acq_stats` and `camfire.frame_rate` and note which counter grows:
+  - `dropped`: the host is too slow or stalling. F1-F4 apply.
+  - `skipped` or `lost_events`: frames are lost between camera and host. F5 applies.
+  - `reconnects`: the link is still resetting. Return to the R5 investigation.
+  Also say where the drops were observed (acq_stats, streamWriter, rtimv on exao6).
+- F1 Publish every frame. Keep a running frame index and, after each wait, copy and write
+  every frame from the last published one up to DCAM's `nFrameCount`, indexing the buffer by
+  `n % buffer_frames`. Count `dropped` only when the backlog exceeds the buffer minus a safety
+  margin (as orcaCtrl's `c_ringMargin`), skipping ahead to the newest frames. `dropped` then
+  becomes real loss and is logged, rate limited, like the others.
+- F2 Size the DCAM buffer by time. Allocate enough for about 1 s at the current frame rate,
+  at least 10 frames, capped at about 2 GB, using a Python port of `orcaBufferFrames()`.
+  For example, 1024x1024 x 2 B at 115 fps is 115 frames, about 240 MB; full frame at 15.8 fps
+  is 16 frames, about 336 MB. Recompute in `start_stream()`, which already runs after every
+  ROI or exposure change.
+- F3 Cut per-frame overhead.
+  - Add a `Dcam.buf_copyframe_into(index, out)` helper that copies into a buffer allocated
+    once per stream. It skips the two property reads and the per-frame allocation.
+  - If magpyx/ImageStreamIO allows it, copy straight into the shmim buffer and post the
+    semaphores, removing one more copy.
+  - Optional: zero-copy with `dcambuf_lockframe()`, as orcaCtrl does.
+- F4 Quieter loop while streaming. While `streaming` is On:
+  - read only temperature and cooler status, every 5 s;
+  - skip the ROI, exposure, binning, bit-depth and defect-mode reads, whose cached values are
+    already updated by the INDI setters;
+  - publish INDI properties only when their values change.
+  This reduces both GIL stalls and USB control traffic during capture.
+- F5 If the losses are camera to host (`skipped` or `lost_events`):
+  - check the port speed with `lsusb -t` (5000M or 10000M);
+  - reduce bandwidth: 8-bit output (`bitdepth` 8), a lower frame rate (longer exposure), or a
+    smaller ROI;
+  - add ROI and bit-depth options to `tools/dcam_soak.py` to reproduce the loss without
+    hamCtrl.
+- Tests: extend `test_hamCtrl.py` with a fake camera that delivers bursts faster than the
+  stream thread reads. Check that F1 publishes every frame with `dropped` 0 while the backlog
+  fits in the buffer, and counts overruns when it doesn't. Add a unit test for the
+  buffer-size function.
 
 ## Questions and Points of Clarification
 1. R4: answered (user, 2026-12-04): count, publish to INDI, rate-limited logging.
@@ -107,6 +176,10 @@ The fix makes the app recover on its own instead of dying:
 6. Rule #20 (`tests/groups.dox`, `TEST_CASE` Doxygen blocks) is written for C++ Catch2 tests.
    For this pytest file I followed its intent: a `\file` docstring, a docstring on every test,
    and the harness wrapped in `\cond`/`\endcond`. It is not added to `groups.dox`.
+8. Round 2 F0: which `acq_stats` counter grows at 1024x1024 (`dropped`, `skipped`,
+   `lost_events`, or `reconnects`), what `frame_rate` reads, and where were the drops seen?
+9. Round 2: approve F1-F4 (host-side fixes) for implementation, plus F5 if the F0 data
+   shows camera-to-host loss? The buffer-memory cap in F2 (about 2 GB) is also open to choice.
 7. Should the upstream Hamamatsu USB3 install (`hamamatsu-usb3-el9-install.md` /
    `install_usb3_el9.sh` in the MagAOX repo) set `usbfs_memory_mb`? It deliberately does not,
    saying to raise it only if frames are lost; this failure is that evidence.
